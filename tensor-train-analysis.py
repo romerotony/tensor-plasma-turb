@@ -1,3 +1,5 @@
+"""Analyze TT compression and render density comparisons for AthenaPK snapshots."""
+
 from __future__ import annotations
 
 import argparse
@@ -19,7 +21,6 @@ import matplotlib.ticker as ticker
 import numpy as np
 import quimb.tensor as qtn
 import seaborn as sns
-from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.transforms import blended_transform_factory
 from numpy.typing import NDArray
@@ -32,9 +33,9 @@ type TensorTrain = tuple[FloatArray, FloatArray, FloatArray]
 type Record = dict[str, Any]
 
 DEFAULT_INPUT = pathlib.Path.home() / "data/turbulence-tensor-data/mach-0.5"
-EPSILONS = (0.01, 0.005, 0.001)
-# Additional tolerances saved to the shared pickle, but excluded from plots.
-EXTRA_EPSILONS = (0.0025, 0.0075)
+# Both tuples are saved to the analysis pickle.
+EPSILONS = (0.01, 0.003162, 0.001)  # Plots and animations, in color order.
+EXTRA_EPSILONS = (0.001778, 0.005623)  # Pickle only.
 MACH_THRESHOLD = 0.1
 SLICE_RESOLUTION = 800
 DENSITY_FIELDS = (("gas", "density"),) + tuple(
@@ -53,6 +54,10 @@ MACH_COMPONENTS = (
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--input-dir", type=pathlib.Path, default=DEFAULT_INPUT)
+  parser.add_argument(
+    "--data", choices=("train", "val"), default="train",
+    help="Write tt-analysis-training.pkl or tt-analysis-validation.pkl (default: train).",
+  )
   parser.add_argument(
     "--output-dir",
     type=pathlib.Path,
@@ -148,19 +153,24 @@ def primitive_components(info: h5py.AttributeManager) -> list[str]:
 
 def analyze_snapshot(snapshot: Record) -> tuple[FloatArray, list[FloatArray], list[Record]]:
   density, metadata = load_density(snapshot["path"])
+  density_mean = float(np.mean(density, dtype=np.float64))
+  density_std = float(np.std(density, dtype=np.float64, mean=density_mean))
   metadata.update(
     {
       "sonic_mach_number_mean": snapshot["sonic_mach_number_mean"],
       "max_mach_number_so_far": snapshot["max_mach_number_so_far"],
-      "density_contrast": float(
-        np.std(density, dtype=np.float64) / np.mean(density, dtype=np.float64)
-      ),
+      "density_mean": density_mean,
+      "density_std": density_std,
+      "density_min": float(density.min()),
+      "density_max": float(density.max()),
     }
   )
   reconstructions = []
   records = []
+  density_norm = float(np.linalg.norm(density.astype(np.float64, copy=False)))
   for epsilon in (*EPSILONS, *EXTRA_EPSILONS):
-    cores = decompose_density(density, epsilon)
+    cutoff = (epsilon * density_norm) ** 2 / 2
+    cores = decompose_density(density, cutoff)
     reconstructed = reconstruct_density(cores)
     metrics = reconstruction_metrics(density, reconstructed, cores)
     records.append({**metadata, **metrics, "requested_epsilon": epsilon})
@@ -191,22 +201,17 @@ def load_density(path: pathlib.Path) -> tuple[FloatArray, Record]:
   return density, metadata
 
 
-def decompose_density(density: FloatArray, epsilon: float) -> TensorTrain:
+def decompose_density(density: FloatArray, cutoff: float) -> TensorTrain:
   """Apply standard TT-SVD with equal absolute error budgets for the two splits."""
   mps = qtn.MatrixProductState.from_dense(
     density,
     dims=density.shape,
     method="svd",
-    cutoff=svd_cutoff(density, epsilon),
+    cutoff=cutoff,
     cutoff_mode="sum2",
     renorm=False,
   )
   return extract_cores(mps)
-
-
-def svd_cutoff(density: FloatArray, epsilon: float) -> float:
-  density_norm = np.linalg.norm(density.astype(np.float64, copy=False))
-  return float((epsilon * density_norm) ** 2 / 2)
 
 
 def extract_cores(mps: qtn.MatrixProductState) -> TensorTrain:
@@ -328,7 +333,10 @@ def build_analysis_record(metadata: Record) -> Record:
     "mach_number": float(metadata["sonic_mach_number_mean"]),
     "max_mach_number_so_far": float(metadata["max_mach_number_so_far"]),
     "driving_off": int(metadata["forcing_accel_rms"] == 0),
-    "density_contrast": metadata["density_contrast"],
+    "density_mean": metadata["density_mean"],
+    "density_std": metadata["density_std"],
+    "density_min": metadata["density_min"],
+    "density_max": metadata["density_max"],
     "epsilon": float(metadata["requested_epsilon"]),
     "resolution": int(metadata["shape"][0]),
     "chi_1": int(metadata["bond_dimensions"][0]),
@@ -340,10 +348,11 @@ def build_analysis_record(metadata: Record) -> Record:
 def print_snapshot_summary(metadata: Record) -> None:
   error = metadata["relative_l2_error"]
   error_text = f"{error:.6f}" if error is not None else "undefined"
+  compression = f"{metadata['compression_ratio']:.2f}x"
   print(
     f"  Epsilon = {metadata['requested_epsilon']:<6g} "
     f"Bond Dims = {str(metadata['bond_dimensions']):<12} "
-    f"Compression = {f'{metadata['compression_ratio']:.2f}x':<11} "
+    f"Compression = {compression:<11} "
     f"Relative L2 Error = {error_text}",
     flush=True,
   )
@@ -372,12 +381,7 @@ def update_analysis_pickle(records: list[Record], output_path: pathlib.Path) -> 
   print(f"Saved Snapshot Records: {output_path}", flush=True)
 
 
-def plot_results(records: list[Record], output_dir: pathlib.Path) -> None:
-  matplotlib.use("Agg")
-  plot_dir = output_dir.parent / "plots"
-  plot_dir.mkdir(parents=True, exist_ok=True)
-  simulation = pathlib.Path(records[0]["source"]).parent.name
-  output = plot_dir / f"tt-analysis-{simulation}.png"
+def plot_results(records: list[Record], output: pathlib.Path) -> None:
   fig = make_figure(records)
   fig.savefig(output, dpi=180)
   plt.close(fig)
@@ -411,29 +415,29 @@ def _make_figure(records: list[Record]) -> Figure:
   fig.suptitle(f"Tensor Train Results - Mach {simulation}")
   mach_ax, rank_ax, compression_ax = axes
 
-  plot_series(mach_ax, times, mach, color=palette[0])
+  mach_ax.plot(times, mach, color=palette[0], linewidth=1.8)
   mach_ax.set_ylabel("Mean Sonic Mach Number")
   mach_ax.set_ylim(bottom=0)
-  for epsilon, color in zip(EPSILONS, palette[1 : 1 + len(EPSILONS)]):
+  for epsilon, color in zip(EPSILONS, palette[1:]):
     group = [record for record in records if record["requested_epsilon"] == epsilon]
     group_times = np.array([record["time"] for record in group])
     ranks = np.array([record["bond_dimensions"] for record in group])
     compression = np.array([record["compression_ratio"] for record in group])
-    for index in range(2):
-      plot_series(
-        rank_ax,
+    lighter_color = tuple(channel + 0.3 * (1 - channel) for channel in color)
+    for bond, (values, bond_color) in enumerate(zip(ranks.T, (lighter_color, color)), start=1):
+      rank_ax.plot(
         group_times,
-        ranks[:, index],
-        label=rf"$\epsilon={epsilon:g},\ \chi_{index + 1}$",
-        linestyle="-",
-        color=tuple(channel + 0.3 * (1 - channel) for channel in color) if index == 0 else color,
+        values,
+        label=rf"$\epsilon={epsilon:g},\ \chi_{bond}$",
+        linewidth=1.8,
+        color=bond_color,
       )
-    plot_series(
-      compression_ax,
+    compression_ax.plot(
       group_times,
       compression,
       label=rf"$\epsilon={epsilon:g}$",
       color=color,
+      linewidth=1.8,
     )
   rank_ax.set_ylabel("Bond Dimension")
   rank_ax.yaxis.set_major_locator(ticker.MaxNLocator(integer=True))
@@ -452,19 +456,6 @@ def _make_figure(records: list[Record]) -> Figure:
     ax.margins(x=0.02)
   sns.despine(fig=fig)
   return fig
-
-
-def plot_series(ax: Axes, times: FloatArray, values: NDArray[np.number[Any]], **style: Any) -> None:
-  sns.lineplot(
-    x=times,
-    y=values,
-    ax=ax,
-    estimator=None,
-    errorbar=None,
-    sort=False,
-    linewidth=1.8,
-    **style,
-  )
 
 
 def driving_disabled_time(records: list[Record]) -> float | None:
@@ -487,7 +478,7 @@ def create_animation(frame_dir: pathlib.Path, output_path: pathlib.Path) -> None
       "-loglevel",
       "quiet",
       "-framerate",
-      "24",
+      "12",
       "-i",
       str(frame_dir / "%d.png"),
       "-vf",
@@ -553,8 +544,8 @@ def main(argv: list[str] | None = None) -> None:
   with tempfile.TemporaryDirectory(dir=plot_dir, prefix=".density-frames-") as tmp:
     frame_dir = pathlib.Path(tmp)
     tasks = (
-      (snapshot, frame_dir / f"{index}.png", color_limits[index])
-      for index, snapshot in enumerate(snapshots)
+      (snapshot, frame_dir / f"{index}.png", limits)
+      for index, (snapshot, limits) in enumerate(zip(snapshots, color_limits))
     )
     with multiprocessing.get_context("spawn").Pool(processes=8) as pool:
       results = pool.imap(process_snapshot, tasks, chunksize=1)
@@ -572,8 +563,10 @@ def main(argv: list[str] | None = None) -> None:
           print_snapshot_summary(record)
     print("\n=== Saving Results ===", flush=True)
     create_animation(frame_dir, animation)
-  update_analysis_pickle(analysis_records, args.output_dir.parent / "tt-analysis.pkl")
-  plot_results(metadata_records, args.output_dir)
+  dataset = "training" if args.data == "train" else "validation"
+  update_analysis_pickle(analysis_records, args.output_dir.parent / f"tt-analysis-{dataset}.pkl")
+  simulation = pathlib.Path(metadata_records[0]["source"]).parent.name
+  plot_results(metadata_records, plot_dir / f"tt-analysis-{simulation}.png")
 
 
 if __name__ == "__main__":
