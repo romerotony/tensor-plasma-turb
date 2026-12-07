@@ -33,7 +33,6 @@ type TensorTrain = tuple[FloatArray, FloatArray, FloatArray]
 type Record = dict[str, Any]
 
 DEFAULT_INPUT = pathlib.Path.home() / "data/turbulence-tensor-data/mach-0.5"
-# Both tuples are saved to the analysis pickle.
 EPSILONS = (0.01, 0.003162, 0.001)  # Plots and animations, in color order.
 EXTRA_EPSILONS = (0.001778, 0.005623)  # Pickle only.
 MACH_THRESHOLD = 0.1
@@ -55,7 +54,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--input-dir", type=pathlib.Path, default=DEFAULT_INPUT)
   parser.add_argument(
-    "--data", choices=("train", "val"), default="train",
+    "--data",
+    choices=("train", "val"),
+    default="train",
     help="Write tt-analysis-training.pkl or tt-analysis-validation.pkl (default: train).",
   )
   parser.add_argument(
@@ -382,13 +383,6 @@ def update_analysis_pickle(records: list[Record], output_path: pathlib.Path) -> 
 
 
 def plot_results(records: list[Record], output: pathlib.Path) -> None:
-  fig = make_figure(records)
-  fig.savefig(output, dpi=180)
-  plt.close(fig)
-  print(f"Saved {output}", flush=True)
-
-
-def make_figure(records: list[Record]) -> Figure:
   with matplotlib.rc_context():
     sns.set_theme(
       style="darkgrid",
@@ -402,10 +396,13 @@ def make_figure(records: list[Record]) -> Figure:
         "axes.spines.right": False,
       },
     )
-    return _make_figure(records)
+    fig = make_figure(records)
+    fig.savefig(output, dpi=180)
+    plt.close(fig)
+  print(f"Saved {output}", flush=True)
 
 
-def _make_figure(records: list[Record]) -> Figure:
+def make_figure(records: list[Record]) -> Figure:
   mach_records = [record for record in records if record["requested_epsilon"] == EPSILONS[0]]
   times = np.array([record["time"] for record in mach_records])
   mach = np.array([record["sonic_mach_number_mean"] for record in mach_records])
@@ -470,7 +467,7 @@ def driving_disabled_time(records: list[Record]) -> float | None:
 
 
 def create_animation(frame_dir: pathlib.Path, output_path: pathlib.Path) -> None:
-  """Call ffmpeg to create animation"""
+  """Encode the rendered frames with system ffmpeg."""
   subprocess.run(
     [
       "ffmpeg",
@@ -532,9 +529,12 @@ def main(argv: list[str] | None = None) -> None:
     "QUIMB_NUM_THREAD_WORKERS",
   ):
     os.environ[name] = "1"
+
+  # Collect Mach numbers and color limits before decomposing the snapshots.
   snapshots = select_snapshots(args.input_dir)
   color_limits = slice_color_limits(snapshots)
 
+  # Analyze and render in parallel, reporting results in snapshot order.
   metadata_records = []
   analysis_records = []
   plot_dir = args.output_dir.parent / "plots"
@@ -563,6 +563,8 @@ def main(argv: list[str] | None = None) -> None:
           print_snapshot_summary(record)
     print("\n=== Saving Results ===", flush=True)
     create_animation(frame_dir, animation)
+
+  # Save records and the summary plot after rendering.
   dataset = "training" if args.data == "train" else "validation"
   update_analysis_pickle(analysis_records, args.output_dir.parent / f"tt-analysis-{dataset}.pkl")
   simulation = pathlib.Path(metadata_records[0]["source"]).parent.name

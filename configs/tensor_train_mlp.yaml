@@ -1,0 +1,29 @@
+general:
+  seed: 42
+
+data:
+  training_data: results/tt-analysis-training.pkl
+  validation_data: results/tt-analysis-validation.pkl
+
+model:
+  hidden_dims:
+    - [24, 12]
+    - [24, 24]
+    - [32, 16]
+    - [24, 12, 8]
+  activation_funcs: [Tanh, GELU]
+  dropout: [0.0, 0.005, 0.01, 0.02]
+  learning_rate: [0.0035, 0.008]
+  weight_decay: [0.000005, 0.00005]
+  batch_size: 256
+  max_epochs: 500
+  patience: 40
+  min_delta: 0.00001
+
+tuning:
+  database_name: tensor-train-mlp
+  study_name: tensor-compression-mlp-v2
+  num_trials: 100
+
+analysis:
+  plot_base_dir: plots

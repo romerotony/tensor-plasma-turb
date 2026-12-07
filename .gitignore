@@ -2,4 +2,6 @@
 .pixi/*
 !.pixi/config.toml
 results/
+/plots/
+/tensor-train-mlp.db*
 __pycache__/
